@@ -27,7 +27,11 @@ from app.ingestion.metadata import source_label  # noqa: E402
 from app.ingestion.pipeline import ingest  # noqa: E402
 from app.providers.embeddings import get_embeddings  # noqa: E402
 from app.providers.llm import get_llm  # noqa: E402
-from app.providers.vectorstore import get_vector_store  # noqa: E402
+from app.providers.vectorstore import (  # noqa: E402
+    clear_vector_store,
+    get_vector_store,
+    stored_metadatas,
+)
 from app.retrieval.retriever import get_retriever  # noqa: E402
 from ui.architecture import render as render_architecture  # noqa: E402
 
@@ -74,8 +78,8 @@ def get_components():
 
 def knowledge_base(vector_store) -> tuple[int, list[str]]:
     """(number of chunks, sorted list of file names) currently in the vector store."""
-    metadatas = vector_store.get(include=["metadatas"])["metadatas"]
-    return len(metadatas), sorted({m.get("source", "unknown") for m in metadatas if m})
+    metadatas = stored_metadatas(vector_store)
+    return len(metadatas), sorted({m.get("source", "unknown") for m in metadatas})
 
 
 def to_history(messages: list[dict]) -> list:
@@ -118,7 +122,7 @@ def show_assistant(content: str, seconds: float | None, documents) -> None:
 st.markdown(
     f'<div class="app-header"><img class="app-logo" src="data:image/png;base64,{LOGO_B64}" '
     'alt="RK logo"><div><div class="app-title">Enterprise AI Knowledge Assistant</div>'
-    '<div class="app-subtitle">DocuMind v0.1 · Section 2 — Ingestion Pipeline</div></div></div>',
+    '<div class="app-subtitle">DocuMind v0.1 · Section 3 — Vector Databases</div></div></div>',
     unsafe_allow_html=True,
 )
 st.divider()
@@ -146,7 +150,7 @@ with st.sidebar:
     st.markdown("### Knowledge Base")
     uploads = st.file_uploader(
         "Upload documents",
-        type=[s.lstrip(".") for s in SUPPORTED],
+        type=sorted(s.lstrip(".") for s in SUPPORTED),
         accept_multiple_files=True,
         label_visibility="collapsed",
     )
@@ -174,18 +178,25 @@ with st.sidebar:
         st.markdown(f'<div class="kb-file">📄 {html.escape(name)}</div>', unsafe_allow_html=True)
     st.metric("Document chunks", chunks)
 
+    # Metadata filter: search only the chosen files (none chosen = search everything)
+    search_in = st.multiselect("Search only in", files, placeholder="All documents")
+
     if st.button("Clear Conversation", width="stretch"):
         st.session_state.messages = []
         st.rerun()
 
     with st.expander("Settings"):
         st.caption(f"Model: `{settings.llm_model}`  \nEmbeddings: `{settings.embedding_model}`")
+        server = settings.qdrant_url if settings.vector_store == "qdrant" else None
+        where = server or "local folder"
+        st.caption(f"Vector DB: `{settings.vector_store}` ({where}) · "
+                   f"collection `{settings.collection_name}`")
         st.caption(
             f"Chunking: `{settings.chunk_strategy}` · size {settings.chunk_size}"
             f" · overlap {settings.chunk_overlap} · top-k {settings.top_k}"
         )
         if st.button("🗑️ Clear knowledge base", width="stretch"):
-            vector_store.reset_collection()
+            clear_vector_store(vector_store)
             st.rerun()
 
 # ---------------------------------------------------------------
@@ -218,7 +229,10 @@ if question := st.chat_input("Ask anything, or ask about your documents..."):
     with st.spinner("Thinking…"):
         start = time.perf_counter()
         # START → route → chat  OR  START → route → retrieve → generate
-        result = graph.invoke({"question": question, "history": history})
+        state = {"question": question, "history": history}
+        if search_in:
+            state["filters"] = {"source": search_in}  # only chunks from these files
+        result = graph.invoke(state)
         seconds = time.perf_counter() - start
 
     reply = {
